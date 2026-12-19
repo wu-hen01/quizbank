@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import threading
+import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
@@ -19,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from . import config, exporter, llm, ocr, parse, quiz, review
 from .db import (
+    backup_db,
     db,
     get_or_create_kp,
     get_or_create_subject,
@@ -26,9 +28,28 @@ from .db import (
     utcnow,
 )
 
+AUTO_BACKUP_SECONDS = 6 * 3600   # 每 6 小时刷新一次当天的备份快照
+
+
+def _auto_backup_loop() -> None:
+    """后台线程：定时给数据库做快照（当天文件覆盖，跨天自动多一份）。"""
+    while True:
+        time.sleep(AUTO_BACKUP_SECONDS)
+        try:
+            backup_db()
+        except Exception as exc:  # 备份失败只记日志，绝不影响服务
+            print(f"[QuizBank] 自动备份失败：{exc}")
+
+
 @asynccontextmanager
 async def _lifespan(_app: "FastAPI"):
-    """启动时补跑上次没解析完的题（进程被关掉时留下的 pending）。"""
+    """启动时备份数据库，并补跑上次没解析完的题。"""
+    try:
+        if backup_db():
+            print("[QuizBank] 已自动备份数据库到 data/backups")
+    except Exception as exc:
+        print(f"[QuizBank] 启动备份失败：{exc}")
+    threading.Thread(target=_auto_backup_loop, daemon=True).start()
     try:
         n = _resume_pending()
         if n:
@@ -39,7 +60,7 @@ async def _lifespan(_app: "FastAPI"):
 
 
 app = FastAPI(
-    title="QuizBank", version="1.0.2", docs_url="/api/docs", lifespan=_lifespan
+    title="QuizBank", version="1.0.3", docs_url="/api/docs", lifespan=_lifespan
 )
 
 
@@ -736,12 +757,21 @@ def list_questions(
     if status:
         sql += " AND q.llm_status = ?"
         params.append(status)
-    sql += " ORDER BY q.id DESC LIMIT ? OFFSET ?"
-    params += [max(1, min(limit, 1000)), max(0, offset)]
+    lim = max(1, min(limit, 1000))
+    off = max(0, offset)
+    count_sql = "SELECT COUNT(*) AS n FROM (" + sql + ")"
 
     with db() as conn:
-        rows = conn.execute(sql, params).fetchall()
-        return {"total": len(rows), "items": [_q_to_dict(conn, r) for r in rows]}
+        total = conn.execute(count_sql, params).fetchone()["n"]
+        rows = conn.execute(
+            sql + " ORDER BY q.id DESC LIMIT ? OFFSET ?", params + [lim, off]
+        ).fetchall()
+        return {
+            "total": total,
+            "limit": lim,
+            "offset": off,
+            "items": [_q_to_dict(conn, r) for r in rows],
+        }
 
 
 @app.get("/api/questions/{qid}")
@@ -805,11 +835,47 @@ def update_question(qid: int, body: QuestionPatch, _=Depends(auth)):
         raise HTTPException(status_code=409, detail=f"保存失败：{exc}")
 
 
+def _gc_images(conn, candidates: List[str]) -> int:
+    """删掉不再被任何题目引用的图片文件，返回清理了几个。
+
+    图片按内容 sha1 去重，同一张图可能被多道题共用，所以只能删「没人引用」的；
+    另外只允许删 IMAGE_DIR 下的直接文件名，防止路径穿越。
+    """
+    names = {p for p in candidates if p and os.path.basename(p) == p}
+    if not names:
+        return 0
+    referenced = set()
+    for row in conn.execute("SELECT image_path, image_paths FROM questions").fetchall():
+        for p in _json_list(row["image_paths"]):
+            referenced.add(p)
+        if row["image_path"]:
+            referenced.add(row["image_path"])
+    removed = 0
+    for name in names - referenced:
+        target = config.IMAGE_DIR / name
+        try:
+            if target.is_file():
+                target.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 @app.delete("/api/questions/{qid}")
 def delete_question(qid: int, _=Depends(auth)):
     with db() as conn:
+        row = conn.execute(
+            "SELECT image_path, image_paths FROM questions WHERE id = ?", (qid,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="题目不存在")
+        paths = _json_list(row["image_paths"])
+        if row["image_path"] and row["image_path"] not in paths:
+            paths.append(row["image_path"])
         conn.execute("DELETE FROM questions WHERE id = ?", (qid,))
-    return {"ok": True}
+        removed = _gc_images(conn, paths)
+    return {"ok": True, "images_removed": removed}
 
 
 @app.post("/api/questions/{qid}/reparse")
@@ -1084,7 +1150,11 @@ def quiz_submit(body: QuizSubmitIn, _=Depends(auth)):
 
 @app.post("/api/quiz/mark")
 def quiz_mark(body: QuizMarkIn, _=Depends(auth)):
-    """简答/填空题的自评：把“对/错”补进去。"""
+    """简答/填空题的自评：把“对/错”补进去。
+
+    只给「最新一次且还没判过」的作答打分，重复调用（双击/网络重试）不会
+    反复推进复习进度。
+    """
     with db() as conn:
         for item in body.items:
             row = conn.execute(
@@ -1094,11 +1164,19 @@ def quiz_mark(body: QuizMarkIn, _=Depends(auth)):
                 continue
             if quiz.is_objective(row["qtype"]):
                 continue
-            conn.execute(
-                "UPDATE attempts SET is_correct = ?"
-                " WHERE id = (SELECT MAX(id) FROM attempts WHERE question_id = ?)",
-                (1 if item.correct else 0, item.id),
+            latest = conn.execute(
+                "SELECT id FROM attempts WHERE question_id = ?"
+                " ORDER BY id DESC LIMIT 1",
+                (item.id,),
+            ).fetchone()
+            if not latest:
+                continue
+            cur = conn.execute(
+                "UPDATE attempts SET is_correct = ? WHERE id = ? AND is_correct IS NULL",
+                (1 if item.correct else 0, latest["id"]),
             )
+            if cur.rowcount != 1:
+                continue
             _apply_quiz_grade(conn, item.id, item.correct)
     return {"ok": True}
 

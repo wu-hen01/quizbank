@@ -88,12 +88,14 @@ async function api(path, options = {}) {
 const state = {
   tab: 'bank',
   questions: [],
+  bankTotal: 0,
+  bankLoadingMore: false,
   subjects: [],
   kps: [],
   filter: { q: '', subject: '', status: '', kp: '' },
-  review: { items: [], index: 0, revealed: false, due: 0 },
+  review: { items: [], index: 0, revealed: false, due: 0, busy: false },
   editing: null,
-  quiz: { items: [], result: null, startedAt: 0, timer: null },
+  quiz: { items: [], result: null, startedAt: 0, timer: null, submitting: false, marking: false },
 };
 
 const TYPE_LABEL = {
@@ -237,15 +239,36 @@ function emptyBlock(title, lines) {
   return box;
 }
 
-async function loadBank(silent) {
+const BANK_PAGE = 200;
+
+function bankParams(offset) {
   const params = new URLSearchParams();
   if (state.filter.q) params.set('q', state.filter.q);
   if (state.filter.subject) params.set('subject', state.filter.subject);
   if (state.filter.kp) params.set('kp', state.filter.kp);
   if (state.filter.status) params.set('status', state.filter.status);
+  params.set('limit', String(BANK_PAGE));
+  params.set('offset', String(offset || 0));
+  return params;
+}
 
-  const data = await api('/api/questions?' + params.toString());
+function updateBankMore(host) {
+  const old = document.getElementById('bank-more');
+  if (old) old.remove();
+  const left = state.bankTotal - state.questions.length;
+  if (left <= 0) return;
+  host.appendChild(h('button', {
+    id: 'bank-more', class: 'btn bank-more',
+    style: 'display:block;margin:14px auto 0;',
+    text: `加载更多（已显示 ${state.questions.length} / 共 ${state.bankTotal} 题，还有 ${left} 题）`,
+    onclick: () => loadMoreBank().catch((e) => toast(e.message, true)),
+  }));
+}
+
+async function loadBank(silent) {
+  const data = await api('/api/questions?' + bankParams(0).toString());
   state.questions = data.items;
+  state.bankTotal = data.total;
 
   const host = document.getElementById('bank-list');
   clear(host);
@@ -257,9 +280,32 @@ async function loadBank(silent) {
     return;
   }
   for (const q of data.items) host.appendChild(questionCard(q));
+  updateBankMore(host);
 
-  if (!silent) console.debug('loaded', data.items.length);
+  if (!silent) console.debug('loaded', data.items.length, 'of', data.total);
   schedulePoll();
+}
+
+async function loadMoreBank() {
+  if (state.bankLoadingMore) return;
+  if (state.questions.length >= state.bankTotal) return;
+  const host = document.getElementById('bank-list');
+  state.bankLoadingMore = true;
+  const btn = document.getElementById('bank-more');
+  if (btn) { btn.disabled = true; btn.textContent = '加载中…'; }
+  try {
+    const data = await api('/api/questions?' + bankParams(state.questions.length).toString());
+    state.bankTotal = data.items.length ? data.total : state.questions.length;
+    for (const q of data.items) {
+      if (state.questions.some((x) => x.id === q.id)) continue;
+      state.questions.push(q);
+      host.appendChild(questionCard(q));
+    }
+    schedulePoll();
+  } finally {
+    state.bankLoadingMore = false;
+    updateBankMore(host);
+  }
 }
 
 let pollTimer = null;
@@ -272,6 +318,8 @@ function schedulePoll() {
 function filterByKp(name) {
   state.filter.kp = name;
   state.filter.subject = '';
+  const sel = document.getElementById('f-subject');
+  if (sel) sel.value = '';
   const chip = document.getElementById('f-kp');
   chip.textContent = name + '  ✕';
   chip.classList.remove('hidden');
@@ -462,7 +510,8 @@ function renderReview() {
 
 async function grade(value) {
   const q = state.review.items[state.review.index];
-  if (!q) return;
+  if (!q || state.review.busy) return;
+  state.review.busy = true;
   try {
     const res = await api('/api/review/' + q.id, { method: 'POST', body: { grade: value } });
     toast('下次复习：' + res.label);
@@ -471,6 +520,8 @@ async function grade(value) {
     renderReview();
   } catch (err) {
     toast(err.message, true);
+  } finally {
+    state.review.busy = false;
   }
 }
 
@@ -772,6 +823,7 @@ async function startQuiz() {
     if (data.count < payload.size) toast(`只抽到 ${data.count} 道题`);
     state.quiz = {
       items: data.items, result: null, startedAt: Date.now(), timer: null,
+      submitting: false, marking: false,
     };
     document.getElementById('quiz-setup').classList.add('hidden');
     document.getElementById('quiz-host').classList.remove('hidden');
@@ -783,18 +835,24 @@ async function startQuiz() {
 }
 
 async function submitQuiz() {
+  if (state.quiz.submitting || state.quiz.result) return;
   const answers = collectQuizAnswers();
   const blank = answers.filter((a) => !a.answer).length;
   if (blank && !window.confirm(`还有 ${blank} 道没答，确定交卷？`)) return;
 
+  state.quiz.submitting = true;
+  for (const btn of document.querySelectorAll('#quiz-host .btn-primary')) btn.disabled = true;
   stopQuizTimer();
   const seconds = Math.floor((Date.now() - state.quiz.startedAt) / 1000);
   try {
     const data = await api('/api/quiz/submit', { method: 'POST', body: { answers, seconds } });
     state.quiz.result = data;
+    state.quiz.submitting = false;
     renderQuizResult();
   } catch (err) {
     toast(err.message, true);
+    state.quiz.submitting = false;
+    for (const btn of document.querySelectorAll('#quiz-host .btn-primary')) btn.disabled = false;
     startQuizTimer();
   }
 }
@@ -815,19 +873,21 @@ function recountQuiz(items, seconds) {
 }
 
 async function markQuizItem(id, correct) {
+  const result = state.quiz.result;
+  if (!result || state.quiz.marking) return;
+  const it = result.items.find((x) => x.id === id);
+  if (!it || it.graded) return;
+  state.quiz.marking = true;
   try {
     await api('/api/quiz/mark', { method: 'POST', body: { items: [{ id, correct }] } });
-    const it = state.quiz.result.items.find((x) => x.id === id);
-    if (it) {
-      it.graded = true;
-      it.correct = correct;
-    }
-    state.quiz.result.score = recountQuiz(
-      state.quiz.result.items, state.quiz.result.seconds
-    );
+    it.graded = true;
+    it.correct = correct;
+    result.score = recountQuiz(result.items, result.seconds);
     renderQuizResult();
   } catch (err) {
     toast(err.message, true);
+  } finally {
+    state.quiz.marking = false;
   }
 }
 
@@ -927,8 +987,9 @@ function retryWrong() {
       id: it.id, stem: it.stem, qtype: it.qtype, options: it.options,
       image_url: it.image_url, subject: '', chapter: '',
       knowledge_points: [], auto_graded: !!it.correct_answer,
+      image_urls: it.image_urls || [],
     })),
-    result: null, startedAt: Date.now(), timer: null,
+    result: null, startedAt: Date.now(), timer: null, submitting: false, marking: false,
   };
   renderQuiz();
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -936,7 +997,7 @@ function retryWrong() {
 
 function resetQuiz() {
   stopQuizTimer();
-  state.quiz = { items: [], result: null, startedAt: 0, timer: null };
+  state.quiz = { items: [], result: null, startedAt: 0, timer: null, submitting: false, marking: false };
   document.getElementById('quiz-host').classList.add('hidden');
   document.getElementById('quiz-setup').classList.remove('hidden');
   loadQuizPool().catch(() => {});

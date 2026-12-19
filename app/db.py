@@ -1,7 +1,9 @@
 """SQLite 存储层：建表、连接、几个小的 get_or_create 辅助函数。"""
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from . import config
@@ -120,6 +122,58 @@ def init_db() -> None:
     with db() as conn:
         conn.executescript(SCHEMA)
         _migrate(conn)
+
+
+BACKUP_KEEP = 7   # 备份保留最近几天的份数
+
+
+def backup_db(keep: int = BACKUP_KEEP) -> Optional[Path]:
+    """用 SQLite 在线备份 API 给数据库拍一份快照，运行中也能安全拷。
+
+    按天一个文件：data/backups/quizbank-YYYYMMDD.db，只保留最近 keep 份。
+    先写 .tmp 再原子替换，备份中途断电也不会留下半个坏文件。
+    """
+    if not config.DB_PATH.exists():
+        return None
+    backup_dir = config.DATA_DIR / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    dest = backup_dir / ("quizbank-%s.db" % datetime.now().strftime("%Y%m%d"))
+    tmp = backup_dir / (dest.name + ".tmp")
+    src = sqlite3.connect(str(config.DB_PATH), timeout=30)
+    try:
+        dst = sqlite3.connect(str(tmp))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    try:
+        os.replace(str(tmp), str(dest))
+    except OSError:
+        # 目标文件被别的程序打开（查看器/杀软扫描）时 replace 会失败，
+        # 退回直接往目标库做一次在线备份。
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        src2 = sqlite3.connect(str(config.DB_PATH), timeout=30)
+        try:
+            dst2 = sqlite3.connect(str(dest))
+            try:
+                src2.backup(dst2)
+            finally:
+                dst2.close()
+        finally:
+            src2.close()
+    if keep > 0:
+        olds = sorted(backup_dir.glob("quizbank-*.db"))
+        for old in olds[:-keep]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    return dest
 
 
 def get_or_create_subject(conn: sqlite3.Connection, name: str) -> Optional[int]:

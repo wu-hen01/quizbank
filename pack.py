@@ -128,7 +128,7 @@ def detect_version() -> str:
             return version
     except (OSError, ValueError):
         pass
-    return "1.0.2"
+    return "1.0.3"
 
 
 def collect() -> list:

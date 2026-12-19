@@ -440,6 +440,105 @@ check("delete 200", r.status_code == 200, r.text[:200])
 after = client.get("/api/questions").json()["total"]
 check("删后少 1 题", after == before - 1, f"{before} -> {after}")
 
+print("[19] 完善项：分页 / 自评幂等 / 删题清图 / 备份")
+
+# 19.1 分页：total 是命中总数，翻页不重复
+for _i in range(2):
+    client.post(
+        "/api/capture",
+        json={"text": "分页填充题 %d：下列说法正确的是？\nA. 甲\nB. 乙\n正确答案：A" % _i},
+    )
+d1 = client.get("/api/questions?limit=1&offset=0").json()
+check("分页 total 是命中总数", d1["total"] > len(d1["items"]) == 1,
+      f"total={d1['total']} items={len(d1['items'])}")
+check("分页回显 limit/offset", d1.get("limit") == 1 and d1.get("offset") == 0,
+      str({k: d1.get(k) for k in ("limit", "offset")}))
+d2 = client.get("/api/questions?limit=1&offset=1").json()
+check("offset 翻到第二题", len(d2["items"]) == 1 and d2["items"][0]["id"] != d1["items"][0]["id"],
+      f"{[x['id'] for x in d1['items']]} vs {[x['id'] for x in d2['items']]}")
+check("翻页 total 不变", d2["total"] == d1["total"], f"{d1['total']} vs {d2['total']}")
+
+# 19.2 自评定错：同一个最新作答只判一次，重复调用不推进复习
+import app.db as _db_mod
+
+r = client.post(
+    "/api/capture",
+    json={"text": "简答：幂等是什么意思？\n我的答案：重复执行结果一致。"},
+)
+sa_id = (r.json().get("question") or {}).get("id")
+check("幂等测试题收录", bool(sa_id), r.text[:200])
+r = client.post("/api/quiz/submit", json={"answers": [{"id": sa_id, "answer": "重复执行结果一致"}]})
+check("简答作答成功返回", r.status_code == 200, r.text[:200])
+
+with _db_mod.db() as _conn:
+    _rev_before = _conn.execute(
+        "SELECT reps FROM reviews WHERE question_id = ?", (sa_id,)
+    ).fetchone()
+    _reps_before = _rev_before["reps"] if _rev_before else 0
+
+r = client.post("/api/quiz/mark", json={"items": [{"id": sa_id, "correct": True}]})
+check("自评 mark 200", r.status_code == 200, r.text[:200])
+with _db_mod.db() as _conn:
+    _rev_after = _conn.execute(
+        "SELECT reps FROM reviews WHERE question_id = ?", (sa_id,)
+    ).fetchone()
+    _reps_after = _rev_after["reps"] if _rev_after else 0
+check("自评推进了复习", _reps_after == _reps_before + 1, f"{_reps_before} -> {_reps_after}")
+
+r = client.post("/api/quiz/mark", json={"items": [{"id": sa_id, "correct": True}]})
+check("重复自评仍返回 200", r.status_code == 200, r.text[:200])
+with _db_mod.db() as _conn:
+    _rev_twice = _conn.execute(
+        "SELECT reps FROM reviews WHERE question_id = ?", (sa_id,)
+    ).fetchone()
+    _reps_twice = _rev_twice["reps"] if _rev_twice else 0
+check("重复自评不重复推进", _reps_twice == _reps_after, f"{_reps_after} -> {_reps_twice}")
+
+# 19.3 删题清图：独占图随之删除，共享图保留到最后一题被删
+def _cap_img(text, img):
+    rr = client.post(
+        "/api/capture",
+        json={"text": text, "images": [img], "url": "http://x.test/gc"},
+    )
+    return rr.json().get("question") or {}
+
+qa = _cap_img("独占图题：选出正确选项。\nA. 甲\nB. 乙\n正确答案：A", _img(b"gc-only"))
+ua = (qa.get("image_urls") or [None])[0]
+check("独占图题收录并带图", bool(qa.get("id")) and bool(ua), str(qa.get("id")))
+r = client.delete(f"/api/questions/{qa['id']}")
+check("删独占图题 200", r.status_code == 200, r.text[:200])
+check("删题后图片被清理", client.get(ua).status_code == 404, ua or "no url")
+
+qb = _cap_img("共享图题一：选出正确选项。\nA. 甲\nB. 乙\n正确答案：A", _img(b"gc-shared"))
+qc = _cap_img("共享图题二：选出正确选项。\nA. 甲\nB. 乙\n正确答案：B", _img(b"gc-shared"))
+ub = (qb.get("image_urls") or [None])[0]
+uc = (qc.get("image_urls") or [None])[0]
+check("两题共用同一张图", bool(ub) and ub == uc, f"{ub} vs {uc}")
+client.delete(f"/api/questions/{qb['id']}")
+check("删一题共享图还在", client.get(ub).status_code == 200, ub or "no url")
+client.delete(f"/api/questions/{qc['id']}")
+check("删两题后共享图清理", client.get(uc).status_code == 404, uc or "no url")
+
+# 19.4 自动备份：生成可读快照，并只保留最近 7 份
+import sqlite3 as _sqlite3
+
+bpath = _db_mod.backup_db()
+check("backup_db 生成快照", bpath is not None and bpath.exists(), str(bpath))
+_bconn = _sqlite3.connect(str(bpath))
+try:
+    _n = _bconn.execute("SELECT COUNT(*) FROM questions").fetchone()[0]
+finally:
+    _bconn.close()
+check("快照可读且有数据", _n >= 1, str(_n))
+
+_bdir = _db_mod.config.DATA_DIR / "backups"
+for _d in range(1, 10):
+    (_bdir / ("quizbank-2020010%d.db" % _d)).write_bytes(b"")
+_db_mod.backup_db(keep=7)
+_names = sorted(p.name for p in _bdir.glob("quizbank-*.db"))
+check("备份只保留 7 份", len(_names) == 7, str(_names))
+check("最旧的备份被清掉", "quizbank-20200101.db" not in _names, str(_names))
+
 print()
 print(f"结果：{ok} 通过 / {fail} 失败")
 sys.exit(1 if fail else 0)
